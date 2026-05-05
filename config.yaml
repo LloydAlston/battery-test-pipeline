@@ -1,0 +1,32 @@
+# Battery Test Pipeline Configuration
+
+pipeline:
+  watch_folder: "data/raw"
+  processed_folder: "data/processed"
+  reports_folder: "reports"
+  auto_watch: false
+
+battery:
+  nominal_capacity_ah: 5.0        # Nominal capacity in Ah
+  nominal_voltage_v: 3.6          # Nominal voltage in V
+  min_voltage_v: 2.5              # Cutoff voltage
+  max_voltage_v: 4.2              # Max charge voltage
+  max_temperature_c: 60.0         # Thermal warning threshold
+  critical_temperature_c: 80.0    # Thermal runaway threshold
+
+analysis:
+  dcir_pulse_duration_s: 10       # Duration for DCIR calculation
+  capacity_fade_threshold: 0.80   # Flag if capacity < 80% of nominal
+  coulombic_efficiency_min: 0.98  # Flag if CE drops below 98%
+  dqdv_smoothing_window: 51       # Savitzky-Golay smoothing window (larger = smoother)
+
+reporting:
+  project_name: "Battery Test Campaign"
+  author: "Test Department"
+  logo_path: null                 # Optional: path to logo PNG
+
+visualization:
+  theme: "dark"                   # "dark" or "light"
+  export_html: true
+  export_png: true
+  dpi: 150
