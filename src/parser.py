@@ -1,63 +1,183 @@
 """
 parser.py
 ---------
-Ingest raw test data from common battery cycler formats:
-  - Generic CSV  (voltage, current, temperature, time columns)
-  - Neware  CSV  (auto-detected by header keywords)
-  - BioLogic MPT (tab-separated, header skip)
-  - Arbin  CSV   (auto-detected)
-  - HDF5 / H5    (channel datasets)
+Ingest and normalize raw test data from diverse battery cycler formats.
 
-All loaders return a normalised DataFrame with columns:
-  time_s, voltage_v, current_a, temperature_c,
-  cycle_index, step_index, step_type
+This module uses a Registry pattern to decouple individual file parsers from 
+the main ingestion logic, allowing for easy extension as new hardware is added.
 """
 
 import re
 import logging
+from abc import ABC, abstractmethod
 from pathlib import Path
+from typing import Type
 
 import h5py
 import numpy as np
 import pandas as pd
 
+from src.exceptions import ParserError
+
 logger = logging.getLogger(__name__)
 
-# ── Column aliases ────────────────────────────────────────────────────────────
+# Standardised column names used throughout the pipeline
+COL_TIME    = "time_s"
+COL_VOLT    = "voltage_v"
+COL_CURR    = "current_a"
+COL_TEMP    = "temperature_c"
+COL_CYCLE   = "cycle_index"
+COL_STEP    = "step_index"
+COL_TYPE    = "step_type"
+
 _ALIASES = {
-    "time_s": [
-        "time", "time_s", "test_time(s)", "test time(s)", "timestamp",
-        "time(s)", "time [s]", "t(s)",
-    ],
-    "voltage_v": [
-        "voltage", "voltage_v", "voltage(v)", "voltage [v]", "v(v)",
-        "ecell/v", "volt", "u(v)",
-    ],
-    "current_a": [
-        "current", "current_a", "current(a)", "current [a]", "i(a)",
-        "<i>/ma", "cur(a)", "i/ma",
-    ],
-    "temperature_c": [
-        "temperature", "temperature_c", "temp", "temp(c)", "temp [c]",
-        "temperature(°c)", "aux_temperature_1(c)", "t(°c)",
-    ],
-    "cycle_index": [
-        "cycle_index", "cycle", "cycle number", "cyc", "cycle_number",
-    ],
-    "step_index": [
-        "step_index", "step", "step number", "step_number",
-    ],
-    "step_type": [
-        "step_type", "status", "state", "mode", "step mode",
-    ],
+    COL_TIME:  ["time", "time_s", "test_time(s)", "test time(s)", "timestamp", "time(s)", "time [s]", "t(s)"],
+    COL_VOLT:  ["voltage", "voltage_v", "voltage(v)", "voltage [v]", "v(v)", "ecell/v", "volt", "u(v)"],
+    COL_CURR:  ["current", "current_a", "current(a)", "current [a]", "i(a)", "<i>/ma", "cur(a)", "i/ma"],
+    COL_TEMP:  ["temperature", "temperature_c", "temp", "temp(c)", "temp [c]", "temperature(°c)", "aux_temperature_1(c)", "t(°c)"],
+    COL_CYCLE: ["cycle_index", "cycle", "cycle number", "cyc", "cycle_number"],
+    COL_STEP:  ["step_index", "step", "step number", "step_number"],
+    COL_TYPE:  ["step_type", "status", "state", "mode", "step mode"],
 }
 
-_CURRENT_MA_KEYWORDS = {"<i>/ma", "i/ma", "cur(ma)"}
+_MA_ALIASES = {"<i>/ma", "i/ma", "cur(ma)"}
 
 
-def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Rename raw columns to the pipeline standard names."""
-    col_map: dict[str, str] = {}
+class BaseParser(ABC):
+    """Abstract base class for all battery data parsers."""
+    
+    @abstractmethod
+    def identify(self, path: Path, header: str) -> bool:
+        """Return True if this parser can handle the given file."""
+        pass
+
+    @abstractmethod
+    def load(self, path: Path) -> pd.DataFrame:
+        """Parse the file and return a raw DataFrame."""
+        pass
+
+    def get_metadata(self, path: Path) -> dict:
+        """Extract metadata (Cell ID, Serial, etc.) from headers if possible."""
+        return {}
+
+
+class NewareParser(BaseParser):
+    def identify(self, path: Path, header: str) -> bool:
+        return any(k in header.lower() for k in ["neware", "barcode", "channel id"])
+
+    def load(self, path: Path) -> pd.DataFrame:
+        # Neware files often have variable header lengths; we find the main data block
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            for i, line in enumerate(f):
+                if re.search(r"record\s*id|step\s*index|cycle\s*index", line, re.I):
+                    return pd.read_csv(path, skiprows=i, encoding="utf-8-sig", low_memory=False)
+        raise ParserError(f"Could not find data header in Neware file: {path.name}")
+
+
+class BioLogicParser(BaseParser):
+    def identify(self, path: Path, header: str) -> bool:
+        return any(k in header.lower() for k in ["ec-lab", "biologic", "ecell/v"])
+
+    def load(self, path: Path) -> pd.DataFrame:
+        # BioLogic MPT files are tab-separated with a fixed header length descriptor
+        with open(path, encoding="latin-1", errors="replace") as f:
+            for line in f:
+                if line.startswith("Nb header lines"):
+                    try:
+                        skip = int(line.split(":")[1].strip()) - 1
+                        return pd.read_csv(path, skiprows=skip, sep="\t", encoding="latin-1", 
+                                           low_memory=False, decimal=",")
+                    except (ValueError, IndexError):
+                        break
+        raise ParserError(f"Invalid BioLogic MPT header in {path.name}")
+
+    def get_metadata(self, path: Path) -> dict:
+        metadata = {}
+        # Attempt to find Cell ID or Experiment Name from header
+        with open(path, encoding="latin-1", errors="replace") as f:
+            for _ in range(15): # Scan first 15 lines
+                line = f.readline()
+                if "Run on" in line:
+                    metadata["timestamp"] = line.split(":", 1)[1].strip()
+                if "Device" in line:
+                    metadata["device"] = line.split(":", 1)[1].strip()
+        return metadata
+
+
+class ArbinParser(BaseParser):
+    def identify(self, path: Path, header: str) -> bool:
+        return any(k in header.lower() for k in ["arbin", "test_time(s)"])
+
+    def load(self, path: Path) -> pd.DataFrame:
+        return pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+
+
+class HDF5Parser(BaseParser):
+    def identify(self, path: Path, header: str) -> bool:
+        return path.suffix.lower() in {".hdf5", ".h5"}
+
+    def load(self, path: Path) -> pd.DataFrame:
+        records = []
+        with h5py.File(path, "r") as f:
+            f.visititems(lambda name, obj: records.append((name, obj[:])) if isinstance(obj, h5py.Dataset) else None)
+        
+        if not records:
+            raise ParserError(f"No datasets found in HDF5: {path.name}")
+
+        data, ref_len = {}, None
+        for name, arr in records:
+            if arr.ndim == 1:
+                if ref_len is None: ref_len = len(arr)
+                if len(arr) == ref_len: data[name.split("/")[-1]] = arr
+        return pd.DataFrame(data)
+
+
+class GenericParser(BaseParser):
+    """Fallback parser for generic CSV files."""
+    def identify(self, path: Path, header: str) -> bool:
+        return True # Always fallback
+
+    def load(self, path: Path) -> pd.DataFrame:
+        for sep in [",", ";", "\t"]:
+            try:
+                df = pd.read_csv(path, sep=sep, encoding="utf-8-sig", low_memory=False)
+                if len(df.columns) > 2: return df
+            except Exception: continue
+        raise ParserError(f"Unrecognized file format or corrupt CSV: {path.name}")
+
+
+# ── Parser Registry ───────────────────────────────────────────────────────────
+
+class ParserRegistry:
+    def __init__(self):
+        self._parsers: list[BaseParser] = [
+            NewareParser(), BioLogicParser(), ArbinParser(), HDF5Parser()
+        ]
+        self._fallback = GenericParser()
+
+    def get_parser(self, path: Path) -> BaseParser:
+        # Peek at first 2KB for identification
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                header = f.read(2048)
+        except Exception:
+            header = ""
+        
+        for p in self._parsers:
+            if p.identify(path, header):
+                return p
+        return self._fallback
+
+
+_REGISTRY = ParserRegistry()
+
+
+# ── Standardisation Logic ─────────────────────────────────────────────────────
+
+def _normalise(df: pd.DataFrame) -> pd.DataFrame:
+    """Rationale: Battery cyclers use wildly inconsistent column names. We map 
+    them to a pipeline standard and handle unit conversions (mA -> A)."""
+    col_map = {}
     lower_cols = {c.lower().strip(): c for c in df.columns}
 
     for standard, aliases in _ALIASES.items():
@@ -65,221 +185,64 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
             if alias.lower() in lower_cols:
                 original = lower_cols[alias.lower()]
                 col_map[original] = standard
-                # Convert mA → A if needed
-                if standard == "current_a" and alias.lower() in _CURRENT_MA_KEYWORDS:
+                # Convert mA -> A if the alias suggests milli-units
+                if standard == COL_CURR and alias.lower() in _MA_ALIASES:
                     df[original] = df[original] / 1000.0
                 break
 
     df = df.rename(columns=col_map)
-
-    # Ensure all expected columns exist
-    for col in ["time_s", "voltage_v", "current_a", "temperature_c",
-                "cycle_index", "step_index", "step_type"]:
+    
+    # Fill missing columns with NaN to avoid KeyError in analysis
+    for col in [COL_TIME, COL_VOLT, COL_CURR, COL_TEMP, COL_CYCLE, COL_STEP, COL_TYPE]:
         if col not in df.columns:
             df[col] = np.nan
-
     return df
 
 
-def _infer_step_type(df: pd.DataFrame) -> pd.DataFrame:
-    """If step_type is missing, infer from current sign."""
-    if df["step_type"].isna().all():
-        conditions = [
-            df["current_a"] > 0.01,
-            df["current_a"] < -0.01,
-        ]
-        choices = ["charge", "discharge"]
-        df["step_type"] = np.select(conditions, choices, default="rest")
+def _infer_indices(df: pd.DataFrame) -> pd.DataFrame:
+    """Rationale: Some exports (Generic CSVs) lack cycle/step info. We infer 
+    step_type from current sign and cycle_index from 'Charge' transitions."""
+    if df[COL_TYPE].isna().all():
+        df[COL_TYPE] = np.select([df[COL_CURR] > 0.01, df[COL_CURR] < -0.01], 
+                                 ["charge", "discharge"], default="rest")
+    
+    if df[COL_CYCLE].isna().all():
+        # New cycle starts when we move from rest/discharge into charge
+        step = df[COL_TYPE].fillna("rest")
+        df[COL_CYCLE] = ((step == "charge") & (step.shift(1) != "charge")).cumsum()
     return df
-
-
-def _infer_cycle_index(df: pd.DataFrame) -> pd.DataFrame:
-    """If cycle_index is missing, detect cycles from step_type transitions."""
-    if df["cycle_index"].isna().all():
-        step = df["step_type"].fillna("rest")
-        # A new cycle starts each time we transition into 'charge'
-        charge_start = (step == "charge") & (step.shift(1) != "charge")
-        df["cycle_index"] = charge_start.cumsum()
-    return df
-
-
-# ── Format detectors ──────────────────────────────────────────────────────────
-
-def _is_neware(header: str) -> bool:
-    return any(k in header.lower() for k in ["neware", "barcode", "channel id"])
-
-
-def _is_biologic(header: str) -> bool:
-    return any(k in header.lower() for k in ["ec-lab", "biologic", "ecell/v"])
-
-
-def _is_arbin(header: str) -> bool:
-    return any(k in header.lower() for k in ["arbin", "test_time(s)", "aux_temperature"])
-
-
-# ── Loaders ───────────────────────────────────────────────────────────────────
-
-def _load_neware_csv(path: Path) -> pd.DataFrame:
-    logger.info("Detected Neware CSV format")
-    # Neware files have a multi-line header; data starts after the line
-    # containing 'Record ID' or similar
-    with open(path, encoding="utf-8-sig", errors="replace") as f:
-        lines = f.readlines()
-
-    skip = 0
-    for i, line in enumerate(lines):
-        if re.search(r"record\s*id|step\s*index|cycle\s*index", line, re.I):
-            skip = i
-            break
-
-    df = pd.read_csv(path, skiprows=skip, encoding="utf-8-sig", low_memory=False)
-    return df
-
-
-def _load_biologic_mpt(path: Path) -> pd.DataFrame:
-    logger.info("Detected BioLogic MPT/CSV format")
-    with open(path, encoding="latin-1", errors="replace") as f:
-        lines = f.readlines()
-
-    # BioLogic header ends at line starting with "Nb header lines :"
-    skip = 0
-    for line in lines:
-        if line.startswith("Nb header lines"):
-            try:
-                skip = int(line.split(":")[1].strip()) - 1
-            except (ValueError, IndexError):
-                skip = 0
-            break
-
-    df = pd.read_csv(
-        path, skiprows=skip, sep="\t", encoding="latin-1",
-        low_memory=False, decimal=","
-    )
-    return df
-
-
-def _load_arbin_csv(path: Path) -> pd.DataFrame:
-    logger.info("Detected Arbin CSV format")
-    df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
-    return df
-
-
-def _load_generic_csv(path: Path) -> pd.DataFrame:
-    logger.info("Loading as generic CSV")
-    # Try comma first, then semicolon
-    for sep in [",", ";", "\t"]:
-        try:
-            df = pd.read_csv(path, sep=sep, encoding="utf-8-sig", low_memory=False)
-            if len(df.columns) > 2:
-                return df
-        except Exception:
-            continue
-    raise ValueError(f"Cannot parse CSV: {path}")
-
-
-def _load_hdf5(path: Path) -> pd.DataFrame:
-    logger.info("Loading HDF5 file")
-    records = []
-    with h5py.File(path, "r") as f:
-        # Walk all datasets and collect arrays
-        def _collect(name, obj):
-            if isinstance(obj, h5py.Dataset):
-                records.append((name, obj[:]))
-
-        f.visititems(_collect)
-
-    if not records:
-        raise ValueError(f"No datasets found in {path}")
-
-    # Attempt to build DataFrame from top-level arrays of equal length
-    data = {}
-    ref_len = None
-    for name, arr in records:
-        key = name.split("/")[-1]
-        if arr.ndim == 1:
-            if ref_len is None:
-                ref_len = len(arr)
-            if len(arr) == ref_len:
-                data[key] = arr
-
-    return pd.DataFrame(data)
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def load(path: str | Path) -> pd.DataFrame:
-    """
-    Load a battery test file and return a normalised DataFrame.
-
-    Parameters
-    ----------
-    path : str or Path
-        Path to the test file (.csv, .txt, .mpt, .hdf5, .h5, .xlsx)
-
-    Returns
-    -------
-    pd.DataFrame
-        Columns: time_s, voltage_v, current_a, temperature_c,
-                 cycle_index, step_index, step_type
-    """
     path = Path(path)
-    suffix = path.suffix.lower()
+    if not path.exists(): raise FileNotFoundError(f"Missing file: {path}")
 
-    if not path.exists():
-        raise FileNotFoundError(f"Test file not found: {path}")
-
-    logger.info("Loading: %s", path.name)
-
-    # ── HDF5 ──
-    if suffix in {".hdf5", ".h5"}:
-        df = _load_hdf5(path)
-
-    # ── Excel ──
-    elif suffix in {".xlsx", ".xls"}:
-        df = pd.read_excel(path)
-
-    # ── Text / CSV ──
-    else:
-        # Peek at header to identify format
-        try:
-            with open(path, encoding="utf-8-sig", errors="replace") as f:
-                header = "".join(f.readline() for _ in range(10))
-        except Exception:
-            header = ""
-
-        if _is_neware(header):
-            df = _load_neware_csv(path)
-        elif _is_biologic(header):
-            df = _load_biologic_mpt(path)
-        elif _is_arbin(header):
-            df = _load_arbin_csv(path)
-        else:
-            df = _load_generic_csv(path)
-
-    # ── Normalise ──
-    df = _normalise_columns(df)
-    df = df.dropna(subset=["time_s", "voltage_v"]).copy()
-    df = df.sort_values("time_s").reset_index(drop=True)
-
-    # Numeric coercion
-    for col in ["time_s", "voltage_v", "current_a", "temperature_c"]:
+    # Use registry to find appropriate parser
+    engine = _REGISTRY.get_parser(path)
+    logger.info("Using %s for %s", engine.__class__.__name__, path.name)
+    
+    df = engine.load(path)
+    df = _normalise(df)
+    
+    # Basic data integrity clean-up
+    df = df.dropna(subset=[COL_TIME, COL_VOLT]).copy()
+    df = df.sort_values(COL_TIME).reset_index(drop=True)
+    
+    # Coerce numeric types (parsers often return objects for mixed columns)
+    for col in [COL_TIME, COL_VOLT, COL_CURR, COL_TEMP]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = _infer_step_type(df)
-    df = _infer_cycle_index(df)
-
-    logger.info(
-        "Loaded %d rows | cycles: %d | duration: %.1f h",
-        len(df),
-        int(df["cycle_index"].max()),
-        df["time_s"].max() / 3600,
-    )
+    df = _infer_indices(df)
+    
+    # Log metadata for traceability
+    meta = engine.get_metadata(path)
+    if meta: logger.info("Metadata extracted: %s", meta)
+    
     return df
 
-
 def save_processed(df: pd.DataFrame, path: str | Path) -> None:
-    """Save the processed DataFrame as a compressed CSV."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(path, index=False, compression="gzip")
-    logger.info("Saved processed data → %s", path)
